@@ -1,0 +1,83 @@
+name: Inventory Terraform Providers Used in CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      org:
+        description: 'GitHub organization to inspect'
+        required: true
+        type: string
+      repo:
+        description: 'Optional repository name (without owner); empty scans the org'
+        required: false
+        type: string
+      hours:
+        description: 'Lookback in hours, default 48; ignored when start_time is set'
+        default: 48
+        type: number
+      start_time:
+        description: 'Optional window start: Unix seconds or ISO timestamp with timezone'
+        required: false
+        type: string
+      end_time:
+        description: 'Optional window end: Unix seconds or ISO timestamp with timezone'
+        required: false
+        type: string
+      parallel:
+        description: 'Concurrent run inspections (1–20)'
+        default: 5
+        type: number
+
+permissions: {}
+
+jobs:
+  inventory:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@e3f713f2d8f53843e71c69a996d56f51aa9adfb9 # v2.14.1
+        with:
+          egress-policy: audit
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Inventory provider executions
+        env:
+          STEPSECURITY_API_KEY: ${{ secrets.API_KEY }}
+          TARGET_ORG: ${{ inputs.org }}
+          TARGET_REPO: ${{ inputs.repo }}
+          HOURS: ${{ inputs.hours }}
+          START_TIME: ${{ inputs.start_time }}
+          END_TIME: ${{ inputs.end_time }}
+          PARALLEL: ${{ inputs.parallel }}
+        run: |
+          set -euo pipefail
+          args=(--org "$TARGET_ORG" --hours "$HOURS" --parallel "$PARALLEL")
+          if [[ -n "$TARGET_REPO" ]]; then args+=(--repo "$TARGET_REPO"); fi
+          if [[ -n "$START_TIME" ]]; then args+=(--start-time "$START_TIME"); fi
+          if [[ -n "$END_TIME" ]]; then args+=(--end-time "$END_TIME"); fi
+          python3 scripts/inventory_terraform_providers.py "${args[@]}"
+      - name: Summarize coverage
+        if: always()
+        run: |
+          if [[ -f terraform-provider-inventory/summary.json ]]; then
+            {
+              echo '## Terraform provider inventory coverage'
+              echo 'Read the coverage flags before interpreting an empty inventory.'
+              echo '```json'
+              cat terraform-provider-inventory/summary.json
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No completed report was produced; do not treat this as zero provider usage.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload inventory and coverage
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: terraform-provider-inventory
+          path: terraform-provider-inventory/
+          if-no-files-found: warn
+          retention-days: 14
