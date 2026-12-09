@@ -505,3 +505,78 @@ The workflow prefers `GH_READ_TOKEN`, falls back to `GITHUB_TOKEN`, and only ski
 - This spends **one GitHub API request per run**, so anonymous access realistically covers fewer than 60 runs. The script reads your actual remaining quota before checking anything and stops with the reset time if it is insufficient, rather than half-completing and reporting the result as if it were whole.
 - For a **private** repo, GitHub returns **404 rather than 403** when a token lacks `actions: read`, which would make every run look deleted. The script verifies repo and Actions-listing access up front, refuses to run on an underscoped token, and warns if literally every run comes back 404.
 - `summary.json` always carries the same keys, and `github_checked` tells you whether the GitHub diff actually ran. Treat `deleted_from_github: 0` as meaningful **only** when `github_checked` is `true`, otherwise nothing was looked at.
+
+### 13. Inventory Terraform Providers Used in CI
+**Workflow:** `.github/workflows/inventory-terraform-providers.yml`
+
+**Script:** `scripts/inventory_terraform_providers.py` (Python 3.9+, standard library only)
+
+Understand which Terraform provider binaries actually executed in your CI workflows, which versions were used, and where to investigate their use. This can support incident response to [HashiCorp's CI systems security incident, HCSEC-2026-64](https://discuss.hashicorp.com/t/hcsec-2026-64-security-update-regarding-hashicorp-ci-systems-updated-december-8-2026/78844): use the inventory to locate relevant runs and compare observed provider versions with your approved versions and the latest vendor guidance.
+
+As of its December 8, 2026 update, HashiCorp reported no evidence that published community or enterprise releases had been compromised; its investigation remained ongoing. **An entry in this inventory is evidence of provider execution, not a finding that the provider is malicious or affected.** This report does not replace the advisory's recommendations or inspect the provider binary for malware.
+
+#### Run it
+
+Set the repository secret `API_KEY` to a StepSecurity API key with **`workflow-runs-read`** access to the target organization/repositories, then run **Inventory Terraform Providers Used in CI** from the Actions tab. Set `org`, optionally `repo`, and leave `hours` at `48` for the default lookback. Process-event collection must be available and enabled for the jobs you want to inspect. No AWS credentials or separate GitHub token are required.
+
+For local use, set `STEPSECURITY_API_KEY` in your environment, then:
+
+```bash
+# All runs recorded by StepSecurity for an organization in the last 48 hours
+python3 scripts/inventory_terraform_providers.py --org example-org
+
+# Limit the scope to one repository
+python3 scripts/inventory_terraform_providers.py \
+  --org example-org --repo infrastructure --hours 48
+
+# Explicit UTC window for incident response (must be within the last 90 days)
+python3 scripts/inventory_terraform_providers.py \
+  --org example-org \
+  --start-time 2026-12-05T00:00:00Z --end-time 2026-12-09T00:00:00Z \
+  --parallel 5
+```
+
+`--start-time` and `--end-time` accept Unix seconds or ISO timestamps with a timezone. The script freezes the window at startup; `--hours` counts backward from the end time and is ignored when an explicit start is supplied. The API filters **run creation time**, not individual process-event time. A run created before the window but rerun inside it will not necessarily appear. The script rejects dates outside the API's 90-day lookback rather than silently changing the requested scope.
+
+#### How the API flow works
+
+All API paths below are relative to `https://agent.api.stepsecurity.io`:
+
+1. List runs with `GET /v1/github/{org}/actions/runs?start_time=...&end_time=...&limit=100`, or `/v1/github/{org}/{repo}/actions/runs?...` for a repository. Follow `next_token` until exhausted, **including when a page has no runs**. This lists StepSecurity's recorded runs, not an independently verified inventory of every GitHub run; the API excludes skipped runs.
+2. Get each run through `GET /v1/github/{org}/{repo}/actions/runs/{run_id}` and inspect its jobs. The script does not filter by workflow name, run conclusion, or registry network traffic.
+3. For each job with `has_raw_process_events`, request `GET /v1/github/{org}/{repo}/actions/runs/{run_id}/jobs/{job_id}/processevents?run_attempt={attempt}`. The response is a **plain-text presigned download URL**, not the process JSON itself.
+4. Download that URL without forwarding the StepSecurity authorization header. Read the PID-keyed `payload`, identify executables named `terraform-provider-*`, and join each process to its parent within the same job.
+5. Extract provider identity/version from modern `.terraform/providers/` paths or legacy `.terraform/plugins/` paths. If only the filename exposes name/version, leave registry and namespace empty instead of assuming `hashicorp`.
+
+Only the **latest attempt returned by the run-detail API** is inspected; that attempt is explicitly passed to the process-event endpoint. Earlier attempts are not scanned. Parent commands may include `validate` and `show` as well as `plan` and `apply`. These records establish that the plugin process executed, not that a particular resource was created or a particular provider RPC was invoked.
+
+#### Outputs and interpretation
+
+The workflow uploads `terraform-provider-inventory/` as an artifact. Locally, change the directory with `--output-dir`.
+
+| File | Contents |
+|---|---|
+| `terraform_providers.csv` | Unique registry/namespace/provider/version/platform/identity-source combinations, process-record counts, distinct run/job counts, first/last observed timestamps |
+| `terraform_provider_executions.csv` | One row per observed provider process, including repository, workflow, run/attempt/job, PID/PPID, executable path, parent executable/command, timestamp and run URL |
+| `job_coverage.csv` | Every inspected job, classified as `downloaded`, `no_telemetry`, or `error` |
+| `summary.json` | Exact query window, listing pages, runs inspected, telemetry coverage, errors and completion flags |
+
+Illustrative inventory rows (not an incident indicator list):
+
+| registry | namespace | provider | version | platform | identity_source |
+|---|---|---|---|---|---|
+| registry.terraform.io | hashicorp | aws | 5.0.0 | linux_amd64 | executable_path |
+| registry.terraform.io | hashicorp | random | 3.6.0 | linux_amd64 | executable_path |
+| | | aws | 3.37.0 | linux_amd64 | filename |
+
+- `processing_complete: true` means pagination and processing of the returned runs completed without recorded errors. It does **not** mean every job had telemetry.
+- `telemetry_complete: false` means errors, missing job telemetry, or unfinished runs prevent complete coverage of that returned run set. Even `true` is limited to the recorded runs/latest attempts and the agent's observation period.
+- Missing telemetry is not evidence of no provider usage. Retention, permissions, disabled collection, and unfinished runs can limit coverage. Failed downloads are reported as errors, not as empty results; the script writes a partial report and exits nonzero on errors.
+- Paths and filenames are claimed identities, not cryptographic verification of binary contents or download origin. Repeated plugin starts count as multiple process records, not multiple unique providers.
+- Raw process arguments and presigned URLs are not saved in reports. Reports still contain repository/job names and executable paths; handle the artifacts according to your organization's access policy. Spreadsheet formula prefixes are escaped in CSV text fields.
+
+#### Scale and optional baseline discovery
+
+The default scans every returned run with bounded concurrency (`--parallel`, default 5, maximum 20), retries transient failures, and prints progress. Expect one API call per listing page and per run, plus one URL request and one object download per job with process events. Time filtering can produce many empty pages with continuation tokens while the service reads older records; do not stop at the first empty page. Start with `--repo` to validate access and estimate cost before an organization-wide scan.
+
+Scenario 1, **Check Baseline Endpoints**, can help prioritize repositories that have contacted `registry.terraform.io:443`. Then run this script with `--repo` for each candidate. This is an optional **partial discovery strategy**, not a completeness filter: cached providers, private registries, mirrors, and new activity absent from the baseline can all be missed. A repository baseline also does not enumerate every matching run in the requested window. The inventory script intentionally does not require registry network activity.
