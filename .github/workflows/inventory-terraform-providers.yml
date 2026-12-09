@@ -11,6 +11,10 @@ on:
         description: 'Optional repository name (without owner); empty scans the org'
         required: false
         type: string
+      full_scan:
+        description: 'Scan all runs without baseline filtering (slower, broader coverage)'
+        default: false
+        type: boolean
       hours:
         description: 'Lookback in hours, default 48; ignored when start_time is set'
         default: 48
@@ -48,6 +52,7 @@ jobs:
           STEPSECURITY_API_KEY: ${{ secrets.API_KEY }}
           TARGET_ORG: ${{ inputs.org }}
           TARGET_REPO: ${{ inputs.repo }}
+          FULL_SCAN: ${{ inputs.full_scan }}
           HOURS: ${{ inputs.hours }}
           START_TIME: ${{ inputs.start_time }}
           END_TIME: ${{ inputs.end_time }}
@@ -55,6 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           args=(--org "$TARGET_ORG" --hours "$HOURS" --parallel "$PARALLEL")
+          if [[ "$FULL_SCAN" == "true" ]]; then args+=(--full-scan); fi
           if [[ -n "$TARGET_REPO" ]]; then args+=(--repo "$TARGET_REPO"); fi
           if [[ -n "$START_TIME" ]]; then args+=(--start-time "$START_TIME"); fi
           if [[ -n "$END_TIME" ]]; then args+=(--end-time "$END_TIME"); fi
