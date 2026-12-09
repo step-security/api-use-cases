@@ -139,6 +139,72 @@ def list_runs(client, org, repo, start, end, runs, summary):
         # Empty pages can still carry a continuation token. Keep going.
 
 
+def discover_repositories(client, org, repo, parallel, summary):
+    """Baseline is a candidate-repository filter, never evidence of zero usage."""
+    owner = '/' + urllib.parse.quote(org, safe='')
+    if repo:
+        repositories = [repo]
+    else:
+        data = client.api(owner + '/actions/security-summary', {'fields': 'repo'})
+        if not isinstance(data, list):
+            raise FetchError('Invalid repository-list response')
+        repositories = sorted({row['Repo'] for row in data if row['Repo'] != '#all#'})
+        if any(not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', name) for name in repositories):
+            raise FetchError('Invalid repository name in repository list')
+    print(f'Checking {len(repositories)} repository baselines for registry.terraform.io:443', flush=True)
+
+    def check(name):
+        row = {'repo': name, 'status': 'no_match', 'error': ''}
+        try:
+            page, seen = 1, 0
+            while True:
+                response = client.api(owner + '/' + urllib.parse.quote(name, safe='') + '/baseline',
+                                      {'search': 'registry.terraform.io', 'page': page, 'limit': 100})
+                if not isinstance(response, dict):
+                    raise FetchError('Invalid baseline response')
+                baseline = response.get('data', response)
+                if not isinstance(baseline, dict) or 'endpoints' not in baseline:
+                    raise FetchError('Invalid baseline response')
+                endpoints = baseline['endpoints']
+                if endpoints is None:
+                    endpoints = []
+                if not isinstance(endpoints, list):
+                    raise FetchError('Invalid baseline endpoints')
+                if any(endpoint['endpoint'].lower() in ('registry.terraform.io:443', 'registry.terraform.io.:443') for endpoint in endpoints):
+                    row['status'] = 'matched'
+                    break
+                seen += len(endpoints)
+                total = response.get('total_endpoints', baseline.get('total_endpoints'))
+                if total is None and 'data' not in response:
+                    break  # Legacy unwrapped, unpaginated response.
+                if not isinstance(total, int) or total < 0:
+                    raise FetchError('Invalid baseline endpoint count')
+                if seen >= total:
+                    break
+                if not endpoints:
+                    raise FetchError('Baseline pagination stopped before total_endpoints')
+                page += 1
+        except (FetchError, ValueError, KeyError, TypeError, AttributeError) as error:
+            row.update(status='error', error=str(error) if isinstance(error, FetchError) else 'Invalid baseline response')
+        return row
+
+    candidates = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+        for row in pool.map(check, repositories):
+            summary['repository_discovery'].append(row)
+            if row['status'] == 'matched':
+                candidates.append(row['repo'])
+                print(f"Baseline match: {row['repo']}", flush=True)
+            elif row['status'] == 'error':
+                summary['errors'].append(dict(row, stage='baseline'))
+            count = len(summary['repository_discovery'])
+            if count % 25 == 0:
+                print(f'Checked {count}/{len(repositories)} baselines; {len(candidates)} matches', flush=True)
+    summary['discovery_complete'] = not any(row['status'] == 'error' for row in summary['repository_discovery'])
+    summary['candidate_repositories'] = candidates
+    return candidates
+
+
 def parse_provider(executable):
     path = executable.replace('\\', '/')
     name = path.rsplit('/', 1)[-1]
@@ -235,7 +301,8 @@ def write_reports(output, executions, jobs, summary):
         jobs_without_telemetry=sum(j['status'] == 'no_telemetry' for j in jobs),
         process_records=sum(j['process_records'] for j in jobs), provider_process_records=len(executions),
         unique_provider_versions=len(inventory))
-    summary['processing_complete'] = summary['listing_complete'] and not summary['errors']
+    write_csv(output / 'repository_discovery.csv', summary.get('repository_discovery', []), ['repo', 'status', 'error'])
+    summary['processing_complete'] = summary['listing_complete'] and summary.get('discovery_complete', True) and not summary['errors']
     summary['telemetry_complete'] = (summary['processing_complete'] and not summary['jobs_without_telemetry']
                                      and not summary['runs_not_completed'])
     (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
@@ -245,6 +312,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--org', required=True)
     parser.add_argument('--repo', help='Optional repository name without owner')
+    parser.add_argument('--full-scan', action='store_true', help='Inspect all recorded runs without baseline filtering')
     parser.add_argument('--hours', type=float, default=48)
     parser.add_argument('--start-time', type=parse_time)
     parser.add_argument('--end-time', type=parse_time)
@@ -265,17 +333,32 @@ def main(argv=None):
         parser.error('Choose a past window shorter than 90 days (with a 60-second boundary margin)')
     summary = dict(organization=args.org, repository=args.repo, start_utc=utc(start), end_utc=utc(end),
         time_filter='run creation time', attempt_scope='latest returned attempt, pinned for job downloads',
+        scan_mode='full' if args.full_scan else 'baseline', scope_limited_by_baseline=not args.full_scan,
+        baseline_endpoint=None if args.full_scan else 'registry.terraform.io:443',
+        discovery_complete=args.full_scan, repository_discovery=[], candidate_repositories=[],
         listing_pages=0, listing_complete=False, listed_runs=0, inspected_runs=0, runs_not_completed=0, errors=[])
     runs, jobs, executions = [], [], []
     client = Client(token)
     print(f"Window: {summary['start_utc']} through {summary['end_utc']}", flush=True)
-    try:
-        list_runs(client, args.org, args.repo, start, end, runs, summary)
-    except (FetchError, ValueError, KeyError, TypeError) as error:
-        summary['errors'].append({'stage': 'listing', 'error': str(error) if isinstance(error, FetchError) else 'Invalid listing response'})
+    targets = [args.repo] if args.full_scan else []
+    if not args.full_scan:
+        try:
+            targets = discover_repositories(client, args.org, args.repo, args.parallel, summary)
+        except (FetchError, ValueError, KeyError, TypeError) as error:
+            summary['errors'].append({'stage': 'repository_discovery', 'error': str(error) if isinstance(error, FetchError) else 'Invalid repository-list response'})
+        print(f'Fast mode: {len(targets)} candidate repositories; coverage is limited by baseline matches', flush=True)
+    listing_ok = True
+    for target in targets:
+        print(f"Listing runs: {args.org}/{target or '[all repositories]'}", flush=True)
+        try:
+            list_runs(client, args.org, target, start, end, runs, summary)
+        except (FetchError, ValueError, KeyError, TypeError) as error:
+            listing_ok = False
+            summary['errors'].append({'stage': 'listing', 'repo': target, 'error': str(error) if isinstance(error, FetchError) else 'Invalid listing response'})
+    summary['listing_complete'] = listing_ok and summary['discovery_complete']
     summary['listed_runs'] = len(runs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel) as pool:
-        # Process every listed run; no registry/baseline or workflow-name filter.
+        # Process every listed run in the selected repositories, regardless of per-run network traffic.
         for result in pool.map(lambda r: inspect_run(client, args.org, r), runs):
             jobs.extend(result['jobs'])
             executions.extend(result['executions'])
@@ -285,7 +368,7 @@ def main(argv=None):
             if summary['inspected_runs'] % 25 == 0:
                 print(f"Inspected {summary['inspected_runs']}/{len(runs)} runs; {len(executions)} provider process records", flush=True)
     write_reports(args.output_dir, executions, jobs, summary)
-    print(json.dumps({k: v for k, v in summary.items() if k != 'errors'}, indent=2))
+    print(json.dumps({k: v for k, v in summary.items() if k not in ('errors', 'repository_discovery')}, indent=2))
     print(f"Reports: {args.output_dir}")
     return 0 if summary['processing_complete'] else 1
 

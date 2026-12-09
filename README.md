@@ -517,17 +517,20 @@ As of its December 8, 2026 update, HashiCorp reported no evidence that published
 
 #### Run it
 
-Set the repository secret `API_KEY` to a StepSecurity API key with **`workflow-runs-read`** access to the target organization/repositories, then run **Inventory Terraform Providers Used in CI** from the Actions tab. Set `org`, optionally `repo`, and leave `hours` at `48` for the default lookback. Process-event collection must be available and enabled for the jobs you want to inspect. No AWS credentials or separate GitHub token are required.
+Set the repository secret `API_KEY` to a StepSecurity API key with **`workflow-runs-read`** access to the target organization/repositories and **`baseline-read`** for the default fast mode, then run **Inventory Terraform Providers Used in CI** from the Actions tab. Set `org`, optionally `repo`, and leave `hours` at `48` for the default lookback. **Fast mode is the default:** it selects repositories whose baseline contains `registry.terraform.io:443`, then inspects their recent runs. Set `full_scan` to `true` to inspect all recorded runs without baseline filtering. Process-event collection must be available and enabled for the jobs you want to inspect. No AWS credentials or separate GitHub token are required.
 
 For local use, set `STEPSECURITY_API_KEY` in your environment, then:
 
 ```bash
-# All runs recorded by StepSecurity for an organization in the last 48 hours
+# Fast mode: recent runs only in repos whose baseline includes the Terraform registry
 python3 scripts/inventory_terraform_providers.py --org example-org
 
-# Limit the scope to one repository
+# Check one repository baseline and inspect its runs if it matches
 python3 scripts/inventory_terraform_providers.py \
   --org example-org --repo infrastructure --hours 48
+
+# Full scan: all recorded runs, including repos with no registry baseline match
+python3 scripts/inventory_terraform_providers.py --org example-org --full-scan
 
 # Explicit UTC window for incident response (must be within the last 90 days)
 python3 scripts/inventory_terraform_providers.py \
@@ -542,11 +545,12 @@ python3 scripts/inventory_terraform_providers.py \
 
 All API paths below are relative to `https://agent.api.stepsecurity.io`:
 
-1. List runs with `GET /v1/github/{org}/actions/runs?start_time=...&end_time=...&limit=100`, or `/v1/github/{org}/{repo}/actions/runs?...` for a repository. Follow `next_token` until exhausted, **including when a page has no runs**. This lists StepSecurity's recorded runs, not an independently verified inventory of every GitHub run; the API excludes skipped runs.
-2. Get each run through `GET /v1/github/{org}/{repo}/actions/runs/{run_id}` and inspect its jobs. The script does not filter by workflow name, run conclusion, or registry network traffic.
-3. For each job with `has_raw_process_events`, request `GET /v1/github/{org}/{repo}/actions/runs/{run_id}/jobs/{job_id}/processevents?run_attempt={attempt}`. The response is a **plain-text presigned download URL**, not the process JSON itself.
-4. Download that URL without forwarding the StepSecurity authorization header. Read the PID-keyed `payload`, identify executables named `terraform-provider-*`, and join each process to its parent within the same job.
-5. Extract provider identity/version from modern `.terraform/providers/` paths or legacy `.terraform/plugins/` paths. If only the filename exposes name/version, leave registry and namespace empty instead of assuming `hashicorp`.
+1. In default fast mode, list repositories using `GET /v1/github/{org}/actions/security-summary?fields=repo` (excluding `#all#`) and read each `GET /v1/github/{org}/{repo}/baseline?search=registry.terraform.io&page=1&limit=100`. Read the current `data.endpoints` response and paginate using `total_endpoints` (legacy top-level `endpoints` is also supported). Select repositories with an exact `registry.terraform.io:443` endpoint match. With `--repo`, check only that repository. With `--full-scan`, skip discovery and baseline calls entirely.
+2. List runs for each selected repository with `GET /v1/github/{org}/{repo}/actions/runs?start_time=...&end_time=...&limit=100`. Full organization scans use `/v1/github/{org}/actions/runs?...`. Fast mode uses only the repository-scoped endpoint; full mode uses the org endpoint unless `--repo` is supplied. Follow `next_token` until exhausted, **including when a page has no runs**. This lists StepSecurity's recorded runs, not an independently verified inventory of every GitHub run; the API excludes skipped runs.
+3. Get each run through `GET /v1/github/{org}/{repo}/actions/runs/{run_id}` and inspect its jobs. Within the selected repositories, the script does not filter by workflow name, run conclusion, or per-run registry network traffic.
+4. For each job with `has_raw_process_events`, request `GET /v1/github/{org}/{repo}/actions/runs/{run_id}/jobs/{job_id}/processevents?run_attempt={attempt}`. The response is a **plain-text presigned download URL**, not the process JSON itself.
+5. Download that URL without forwarding the StepSecurity authorization header. Read the PID-keyed `payload`, identify executables named `terraform-provider-*`, and join each process to its parent within the same job.
+6. Extract provider identity/version from modern `.terraform/providers/` paths or legacy `.terraform/plugins/` paths. If only the filename exposes name/version, leave registry and namespace empty instead of assuming `hashicorp`.
 
 Only the **latest attempt returned by the run-detail API** is inspected; that attempt is explicitly passed to the process-event endpoint. Earlier attempts are not scanned. Parent commands may include `validate` and `show` as well as `plan` and `apply`. These records establish that the plugin process executed, not that a particular resource was created or a particular provider RPC was invoked.
 
@@ -559,7 +563,8 @@ The workflow uploads `terraform-provider-inventory/` as an artifact. Locally, ch
 | `terraform_providers.csv` | Unique registry/namespace/provider/version/platform/identity-source combinations, process-record counts, distinct run/job counts, first/last observed timestamps |
 | `terraform_provider_executions.csv` | One row per observed provider process, including repository, workflow, run/attempt/job, PID/PPID, executable path, parent executable/command, timestamp and run URL |
 | `job_coverage.csv` | Every inspected job, classified as `downloaded`, `no_telemetry`, or `error` |
-| `summary.json` | Exact query window, listing pages, runs inspected, telemetry coverage, errors and completion flags |
+| `repository_discovery.csv` | Fast-mode baseline results per repo: `matched`, `no_match`, or `error`; header only for full scans |
+| `summary.json` | Scan mode, candidate repositories, baseline scope limitation, exact query window, listing pages, runs inspected, telemetry coverage, errors and completion flags |
 
 Illustrative inventory rows (not an incident indicator list):
 
@@ -569,14 +574,17 @@ Illustrative inventory rows (not an incident indicator list):
 | registry.terraform.io | hashicorp | random | 3.6.0 | linux_amd64 | executable_path |
 | | | aws | 3.37.0 | linux_amd64 | filename |
 
-- `processing_complete: true` means pagination and processing of the returned runs completed without recorded errors. It does **not** mean every job had telemetry.
-- `telemetry_complete: false` means errors, missing job telemetry, or unfinished runs prevent complete coverage of that returned run set. Even `true` is limited to the recorded runs/latest attempts and the agent's observation period.
+- `scope_limited_by_baseline: true` identifies fast-mode results, even when no repositories matched. An empty fast-mode report is not evidence of no Terraform usage across the organization. `scan_mode` is `baseline` or `full`.
+- `processing_complete: true` means repository discovery (when applicable), pagination and processing of the returned runs completed without recorded errors. It does **not** mean every job had telemetry.
+- `telemetry_complete: false` means errors, missing job telemetry, or unfinished runs prevent complete coverage of that returned run set. In fast mode this flag applies only to the selected repositories; it never removes the baseline scope limitation. Even `true` is limited to the recorded runs/latest attempts and the agent's observation period.
 - Missing telemetry is not evidence of no provider usage. Retention, permissions, disabled collection, and unfinished runs can limit coverage. Failed downloads are reported as errors, not as empty results; the script writes a partial report and exits nonzero on errors.
 - Paths and filenames are claimed identities, not cryptographic verification of binary contents or download origin. Repeated plugin starts count as multiple process records, not multiple unique providers.
 - Raw process arguments and presigned URLs are not saved in reports. Reports still contain repository/job names and executable paths; handle the artifacts according to your organization's access policy. Spreadsheet formula prefixes are escaped in CSV text fields.
 
-#### Scale and optional baseline discovery
+#### Fast mode versus full scan
 
-The default scans every returned run with bounded concurrency (`--parallel`, default 5, maximum 20), retries transient failures, and prints progress. Expect one API call per listing page and per run, plus one URL request and one object download per job with process events. Time filtering can produce many empty pages with continuation tokens while the service reads older records; do not stop at the first empty page. Start with `--repo` to validate access and estimate cost before an organization-wide scan.
+Fast mode checks repository baselines with bounded concurrency (`--parallel`, default 5, maximum 20), then lists and inspects only matching repositories' runs. The same setting bounds run inspections. Baseline and repository-list failures produce an explicit partial report and nonzero exit; the script never silently falls back to an expensive full scan. `repository_discovery.csv` records every checked baseline, including non-matches and failures. Use `--full-scan` (workflow input `full_scan: true`) when you need broader coverage or only have workflow-run permissions.
 
-Scenario 1, **Check Baseline Endpoints**, can help prioritize repositories that have contacted `registry.terraform.io:443`. Then run this script with `--repo` for each candidate. This is an optional **partial discovery strategy**, not a completeness filter: cached providers, private registries, mirrors, and new activity absent from the baseline can all be missed. A repository baseline also does not enumerate every matching run in the requested window. The inventory script intentionally does not require registry network activity.
+Baselines are aggregate observations, **not a list of runs in the last 48 hours**. Fast mode can miss cached providers, private registries, mirrors, and new activity absent from the baseline. It is a triage optimization, not a complete organization-wide provider inventory. Even if a repository has a baseline match, every returned run in that repository is inspected; an individual run need not contact the registry.
+
+Full scans retain the original behavior and can take substantially longer in large organizations. Expect one API call per listing page and per run, plus one URL request and one object download per job with process events. Fast mode adds one repository-list request (unless `--repo` is set) and one baseline request per repository, but avoids listing and downloading runs from non-matching repositories. Both modes retry transient failures and print progress. Time filtering can produce many empty pages with continuation tokens while the service reads older records; do not stop at the first empty page. Start with `--repo` to validate access before scanning an organization.

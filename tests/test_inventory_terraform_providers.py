@@ -11,6 +11,75 @@ SPEC.loader.exec_module(m)
 
 
 class InventoryTests(unittest.TestCase):
+    def test_baseline_discovery_matches_and_reports_errors(self):
+        client = MagicMock()
+        def api(path, params=None):
+            if path.endswith('security-summary'):
+                return [{'Repo': '#all#'}, {'Repo': 'infra'}, {'Repo': 'web'}, {'Repo': 'denied'}]
+            if '/infra/' in path:
+                return {'endpoints': [{'endpoint': 'registry.terraform.io:443'}]}
+            if '/web/' in path:
+                return {'endpoints': [{'endpoint': 'registry.terraform.io.evil.test:443'}]}
+            raise m.FetchError('HTTP 403')
+        client.api.side_effect = api
+        summary = {'repository_discovery': [], 'errors': []}
+        self.assertEqual(m.discover_repositories(client, 'example', None, 2, summary), ['infra'])
+        self.assertFalse(summary['discovery_complete'])
+        self.assertEqual(summary['errors'][0]['stage'], 'baseline')
+        self.assertEqual({r['repo']: r['status'] for r in summary['repository_discovery']},
+                         {'infra': 'matched', 'web': 'no_match', 'denied': 'error'})
+
+    def test_default_fast_mode_lists_only_matching_repositories(self):
+        calls = []
+        def api(path, params=None):
+            calls.append(path)
+            if path.endswith('security-summary'):
+                return [{'Repo': 'infra'}, {'Repo': 'web'}]
+            if path.endswith('/infra/baseline'):
+                return {'endpoints': [{'endpoint': 'registry.terraform.io:443'}]}
+            if path.endswith('/web/baseline'):
+                return {'endpoints': []}
+            if path == '/example/infra/actions/runs':
+                return {'workflow_runs': []}
+            self.fail('Unexpected API path: ' + path)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(m.os.environ, {'STEPSECURITY_API_KEY': 'test'}), patch.object(m.Client, 'api', side_effect=api):
+            self.assertEqual(m.main(['--org', 'example', '--output-dir', tmp]), 0)
+            summary = json.loads((Path(tmp) / 'summary.json').read_text())
+            self.assertEqual(summary['scan_mode'], 'baseline')
+            self.assertTrue(summary['scope_limited_by_baseline'])
+            self.assertEqual(summary['candidate_repositories'], ['infra'])
+            self.assertNotIn('/example/actions/runs', calls)
+            self.assertNotIn('/example/web/actions/runs', calls)
+
+    def test_no_match_is_explicit_and_full_scan_bypasses_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(m.os.environ, {'STEPSECURITY_API_KEY': 'test'}), patch.object(m.Client, 'api', return_value={'endpoints': []}) as api:
+            self.assertEqual(m.main(['--org', 'example', '--repo', 'infra', '--output-dir', tmp]), 0)
+            self.assertEqual(api.call_count, 1)
+            summary = json.loads((Path(tmp) / 'summary.json').read_text())
+            self.assertEqual(summary['repository_discovery'][0]['status'], 'no_match')
+            self.assertTrue(summary['scope_limited_by_baseline'])
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(m.os.environ, {'STEPSECURITY_API_KEY': 'test'}), patch.object(m.Client, 'api', return_value={'workflow_runs': []}) as api:
+            self.assertEqual(m.main(['--org', 'example', '--full-scan', '--output-dir', tmp]), 0)
+            self.assertEqual(api.call_args.args[0], '/example/actions/runs')
+            summary = json.loads((Path(tmp) / 'summary.json').read_text())
+            self.assertFalse(summary['scope_limited_by_baseline'])
+            self.assertEqual(summary['scan_mode'], 'full')
+
+    def test_wrapped_paginated_baseline_and_invalid_shape(self):
+        client = MagicMock()
+        client.api.side_effect = [
+            {'data': {'endpoints': [{'endpoint': 'registry.terraform.io.evil.test:443'}]}, 'total_endpoints': 2},
+            {'data': {'endpoints': [{'endpoint': 'registry.terraform.io:443'}]}, 'total_endpoints': 2}]
+        summary = {'repository_discovery': [], 'errors': []}
+        self.assertEqual(m.discover_repositories(client, 'example', 'infra', 1, summary), ['infra'])
+        self.assertEqual(client.api.call_args.args[1], {'search': 'registry.terraform.io', 'page': 2, 'limit': 100})
+        client.api.side_effect = None
+        client.api.return_value = {'unexpected': 'response'}
+        summary = {'repository_discovery': [], 'errors': []}
+        self.assertEqual(m.discover_repositories(client, 'example', 'infra', 1, summary), [])
+        self.assertFalse(summary['discovery_complete'])
+        self.assertEqual(summary['repository_discovery'][0]['status'], 'error')
+
     def test_provider_paths(self):
         for root in ('providers', 'plugins'):
             parsed = m.parse_provider(f'.terraform/{root}/registry.terraform.io/hashicorp/aws/5.0.0/linux_amd64/terraform-provider-aws_v5.0.0_x5')
@@ -77,7 +146,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_partial_listing_preserves_report_and_nonzero_exit(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(m.os.environ, {'STEPSECURITY_API_KEY': 'test'}), patch.object(m.Client, 'api', side_effect=m.FetchError('HTTP 403')):
-            status = m.main(['--org', 'example', '--output-dir', tmp])
+            status = m.main(['--org', 'example', '--full-scan', '--output-dir', tmp])
             summary = json.loads((Path(tmp) / 'summary.json').read_text())
             self.assertEqual(status, 1)
             self.assertFalse(summary['processing_complete'])
